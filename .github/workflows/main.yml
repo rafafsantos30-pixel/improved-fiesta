@@ -1,7 +1,7 @@
 
-name: Build TL Optimizer - Windows x64 (EXE + MSI)
+name: TL Optimizer - Build Windows EXE and MSI
 
-"on":
+on:
   workflow_dispatch:
   push:
     branches:
@@ -23,9 +23,9 @@ concurrency:
 
 jobs:
   build-windows-x64:
-    name: Prepare tools and build EXE / MSI
+    name: Prepare toolchains and build x64 installers
     runs-on: windows-2022
-    timeout-minutes: 60
+    timeout-minutes: 90
 
     env:
       CI: 'true'
@@ -33,196 +33,286 @@ jobs:
       DEBUG: electron-builder
 
     steps:
-      # 1. Baixar código
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. Instalar Node.js
+      # NODE.JS
       - name: Install Node.js 22
         uses: actions/setup-node@v4
         with:
           node-version: '22.x'
 
-      # 3. Instalar .NET SDK / C#
-      - name: Install .NET SDK 8
+      # C# / .NET
+      - name: Install .NET 8 and 10 SDKs
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: |
+            8.0.x
+            10.0.x
 
-      # 4. Configurar MSBuild / Visual Studio
-      - name: Configure Visual Studio MSBuild
+      # VISUAL STUDIO / MSBUILD
+      - name: Configure MSBuild
         uses: microsoft/setup-msbuild@v2
         with:
           vs-version: '[17.0,18.0)'
+          msbuild-architecture: x64
 
-      # 5. Instalar NuGet
+      # NUGET
       - name: Install NuGet CLI
         uses: NuGet/setup-nuget@v2
 
-      # 6. Preparar compilador C/C++
-      - name: Configure MSVC x64 compiler
+      # C / C++ / WINDOWS SDK
+      - name: Configure MSVC x64 and Windows SDK
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
-      # 7. Verificar ferramentas
-      - name: Verify build tools
+      # LOCATE PACKAGE.JSON AUTOMATICALLY
+      - name: Locate TL Optimizer project root
+        id: locate-project
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = $env:GITHUB_WORKSPACE
+          $ignored = '[\\/](node_modules|\.git|release|dist|\.next|\.cache)[\\/]'
+
+          $candidates = Get-ChildItem -LiteralPath $repo -Filter 'package.json' -File -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notmatch $ignored }
+
+          $valid = @()
+
+          foreach ($candidate in $candidates) {
+            try {
+              $manifest = Get-Content -LiteralPath $candidate.FullName -Raw | ConvertFrom-Json
+              $hasElectronMain = ($manifest.main -eq 'electron/main.cjs')
+              $hasBuildScript = $null -ne $manifest.scripts -and $null -ne $manifest.scripts.'dist:win:x64'
+              $hasHtml = Test-Path -LiteralPath (Join-Path $candidate.DirectoryName 'index.html')
+
+              if ($hasElectronMain -and $hasBuildScript -and $hasHtml) {
+                $valid += $candidate
+              }
+            }
+            catch {
+              Write-Host "Ignoring invalid package manifest: $($candidate.FullName)"
+            }
+          }
+
+          if ($valid.Count -eq 0) {
+            Write-Host 'Repository files:'
+            Get-ChildItem -LiteralPath $repo -Force | Format-Table Name, Mode
+
+            throw 'TL Optimizer project not found. Upload the project contents or keep tl-optimizer as a subfolder.'
+          }
+
+          $selected = $valid | Sort-Object { $_.FullName.Length } | Select-Object -First 1
+          $projectRoot = $selected.DirectoryName
+
+          Write-Host "TL Optimizer project root: $projectRoot"
+
+          Add-Content -Path $env:GITHUB_ENV -Value "TL_PROJECT_DIR=$projectRoot" -Encoding utf8
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "project_dir=$projectRoot" -Encoding utf8
+
+      # VERIFY TOOLCHAINS
+      - name: Verify installed build dependencies
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
 
-          Write-Host '=== NODE / NPM ==='
+          Write-Host '===== NODE / NPM ====='
           node --version
           npm --version
 
-          Write-Host '=== DOTNET / CSHARP ==='
-          dotnet --info
+          Write-Host '===== DOTNET / C# ====='
+          dotnet --list-sdks
 
-          Write-Host '=== MSBUILD ==='
+          Write-Host '===== MSBUILD ====='
           msbuild -version -nologo
 
-          Write-Host '=== NUGET ==='
+          Write-Host '===== NUGET ====='
           nuget help | Select-Object -First 3
 
-          Write-Host '=== MSVC / C++ ==='
-          $compiler = Get-Command cl.exe -ErrorAction Stop
-          Write-Host $compiler.Source
+          Write-Host '===== MSVC ====='
+          $cl = Get-Command cl.exe -ErrorAction Stop
+          Write-Host $cl.Source
 
-          Write-Host 'Build environment ready.'
+          Write-Host '===== WINDOWS SDK ====='
+          if (-not $env:WindowsSdkDir) {
+            Write-Warning 'WindowsSdkDir was not exported; MSVC is still configured and the hosted SDK is available.'
+          } else {
+            Write-Host $env:WindowsSdkDir
+          }
 
-      # 8. Restaurar e compilar C# caso existam projetos
-      - name: Restore NuGet packages and build C# projects when present
+          Write-Host 'All required toolchains are available.'
+
+      # RESTORE AND COMPILE C# IF PRESENT
+      - name: Restore NuGet and compile CSharp projects when present
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          Set-Location $env:TL_PROJECT_DIR
 
-          $root = $env:GITHUB_WORKSPACE
-          $excluded = '\\(node_modules|release|\.git|\.electron-gyp)\\'
+          $skip = '[\\/](node_modules|\.git|release|dist)[\\/]'
 
-          $solutions = @(
-            Get-ChildItem -Path $root -Filter '*.sln' -File -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -notmatch $excluded }
-          )
+          $solutions = @(Get-ChildItem -LiteralPath . -Filter '*.sln' -File -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notmatch $skip })
 
-          $projects = @(
-            Get-ChildItem -Path $root -Filter '*.csproj' -File -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -notmatch $excluded }
-          )
+          $projects = @(Get-ChildItem -LiteralPath . -Filter '*.csproj' -File -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notmatch $skip })
 
           if ($solutions.Count -gt 0) {
             foreach ($solution in $solutions) {
-
-              Write-Host "Restoring: $($solution.FullName)"
+              Write-Host "NuGet restore: $($solution.FullName)"
 
               & nuget restore $solution.FullName -NonInteractive
 
               if ($LASTEXITCODE -ne 0) {
-                throw "NuGet restore failed: $($solution.Name)"
+                throw "NuGet restore failed for $($solution.Name)"
               }
 
-              Write-Host "Building: $($solution.FullName)"
+              Write-Host "MSBuild Release: $($solution.FullName)"
 
-              & msbuild $solution.FullName /m /restore /p:Configuration=Release /p:RestoreIgnoreFailedSources=true /verbosity:minimal
+              & msbuild $solution.FullName /m /restore /p:Configuration=Release /verbosity:minimal
 
               if ($LASTEXITCODE -ne 0) {
-                throw "MSBuild failed: $($solution.Name)"
+                throw "MSBuild failed for $($solution.Name)"
               }
             }
           }
           elseif ($projects.Count -gt 0) {
             foreach ($project in $projects) {
+              Write-Host "MSBuild Release: $($project.FullName)"
 
-              Write-Host "Building C# project: $($project.FullName)"
-
-              & msbuild $project.FullName /m /restore /p:Configuration=Release /p:RestoreIgnoreFailedSources=true /verbosity:minimal
+              & msbuild $project.FullName /m /restore /p:Configuration=Release /verbosity:minimal
 
               if ($LASTEXITCODE -ne 0) {
-                throw "MSBuild failed: $($project.Name)"
+                throw "MSBuild failed for $($project.Name)"
               }
             }
           }
           else {
-            Write-Host 'No C# projects found. Skipping C# compilation.'
+            Write-Host 'No .sln or .csproj found. C# tools are installed; no C# source exists in this Electron project.'
           }
 
-      # 9. Instalar dependências JavaScript
-      - name: Install npm dependencies
+      # INSTALL JAVASCRIPT AND ELECTRON DEPENDENCIES
+      - name: Install npm and Electron dependencies
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          Set-Location $env:TL_PROJECT_DIR
 
-          if (-not (Test-Path 'package.json')) {
-            throw 'package.json not found in repository root.'
+          if (-not (Test-Path -LiteralPath 'package.json')) {
+            throw "package.json not found: $env:TL_PROJECT_DIR"
           }
 
-          npm install --include=dev --no-audit --no-fund
+          npm config set fund false
+          npm config set audit false
+          npm config set fetch-retries 5
+          npm config set fetch-retry-mintimeout 20000
+          npm config set fetch-retry-maxtimeout 120000
+
+          npm install --include=dev --no-audit --no-fund --prefer-online
 
           if ($LASTEXITCODE -ne 0) {
-            throw 'npm installation failed.'
+            throw 'npm install failed while installing Electron and electron-builder.'
           }
 
-      # 10. Verificar Electron Builder
-      - name: Verify Electron Builder configuration
+      # VALIDATE PROJECT FILES
+      - name: Validate project and Windows package targets
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          Set-Location $env:TL_PROJECT_DIR
+
+          $required = @(
+            'package.json',
+            'index.html',
+            'styles.css',
+            'app.js',
+            'electron/main.cjs',
+            'electron/preload.cjs',
+            'assets/icon.ico'
+          )
+
+          foreach ($file in $required) {
+            if (-not (Test-Path -LiteralPath $file)) {
+              throw "Required project file missing: $file"
+            }
+          }
+
+          node --check app.js
+          if ($LASTEXITCODE -ne 0) {
+            throw 'app.js contains a JavaScript syntax error.'
+          }
+
+          node --check electron/main.cjs
+          if ($LASTEXITCODE -ne 0) {
+            throw 'electron/main.cjs contains a JavaScript syntax error.'
+          }
+
+          node --check electron/preload.cjs
+          if ($LASTEXITCODE -ne 0) {
+            throw 'electron/preload.cjs contains a JavaScript syntax error.'
+          }
+
+          node -e "const p=require('./package.json'); const t=(p.build&&p.build.win&&p.build.win.target)||[]; const names=t.map(x=>typeof x==='string'?x:x.target); for (const n of ['nsis','msi','portable']) if (!names.includes(n)) throw new Error('Missing Windows target: '+n); if (!p.scripts || !p.scripts['dist:win:x64']) throw new Error('Missing dist:win:x64 npm script'); console.log('NSIS EXE, MSI and portable EXE targets are configured.');"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw 'package.json Windows packaging configuration is invalid.'
+          }
 
           npx electron-builder --version
 
-          node -e "const p=require('./package.json'); if (!p.build || !p.build.win || !p.build.win.target.some(t => t.target === 'msi') || !p.build.win.target.some(t => t.target === 'nsis') || !p.build.win.target.some(t => t.target === 'portable')) { console.error('Missing MSI/NSIS/portable targets'); process.exit(1); } console.log('All Windows targets verified.');"
+          if ($LASTEXITCODE -ne 0) {
+            throw 'electron-builder could not be started.'
+          }
 
-      # 11. Compilar instaladores
-      - name: Build Windows installers
+      # BUILD MSI + EXE
+      - name: Build Windows x64 MSI and EXE installers
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          Set-Location $env:TL_PROJECT_DIR
 
-          npm run dist:win:x64
+          npm run dist:win:x64 -- --publish never
 
           if ($LASTEXITCODE -ne 0) {
-            throw 'Electron Builder failed.'
+            throw 'electron-builder failed to build the MSI/EXE installers.'
           }
 
-      # 12. Verificar arquivos gerados
-      - name: Validate generated files
+      # VALIDATE OUTPUT
+      - name: Validate MSI and EXE artifacts
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          Set-Location $env:TL_PROJECT_DIR
 
-          $output = Join-Path $env:GITHUB_WORKSPACE 'release'
+          $release = Join-Path $env:TL_PROJECT_DIR 'release'
 
-          if (-not (Test-Path $output)) {
-            throw 'Release folder not found.'
+          if (-not (Test-Path -LiteralPath $release)) {
+            throw 'release/ folder was not created.'
           }
 
-          $executables = @(
-            Get-ChildItem -Path $output -Filter '*.exe' -File -Recurse
-          )
+          $exe = @(Get-ChildItem -LiteralPath $release -Filter '*.exe' -File -Recurse)
+          $msi = @(Get-ChildItem -LiteralPath $release -Filter '*.msi' -File -Recurse)
 
-          $msiFiles = @(
-            Get-ChildItem -Path $output -Filter '*.msi' -File -Recurse
-          )
+          Write-Host '===== RELEASE FILES ====='
+          Get-ChildItem -LiteralPath $release -File -Recurse | Format-Table Name, Length
 
-          Write-Host '=== GENERATED INSTALLERS ==='
-
-          Get-ChildItem -Path $output -File -Recurse |
-            Format-Table Name, Length
-
-          if ($executables.Count -lt 2) {
-            throw 'Expected NSIS setup EXE and portable EXE.'
+          if ($exe.Count -lt 2) {
+            throw "Expected setup EXE and portable EXE; found $($exe.Count)."
           }
 
-          if ($msiFiles.Count -lt 1) {
-            throw 'MSI installer was not generated.'
+          if ($msi.Count -lt 1) {
+            throw 'MSI was not generated. Review the WiX/electron-builder output above.'
           }
 
-          Write-Host 'All installers generated successfully.'
+          Write-Host "Validated $($exe.Count) EXE file(s) and $($msi.Count) MSI file(s)."
 
-      # 13. Publicar arquivos
-      - name: Upload Windows installers
+      # UPLOAD ARTIFACTS
+      - name: Upload MSI and EXE installers
         uses: actions/upload-artifact@v4
         with:
           name: TL-Optimizer-Windows-x64-EXE-MSI
-          path: release/
+          path: ${{ steps.locate-project.outputs.project_dir }}/release/
           if-no-files-found: error
           retention-days: 30
