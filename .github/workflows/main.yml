@@ -1,7 +1,6 @@
-
 name: TL Optimizer - Build Windows EXE and MSI
 
-on:
+"on":
   workflow_dispatch:
   push:
     branches:
@@ -9,10 +8,6 @@ on:
       - master
     tags:
       - 'v*'
-  pull_request:
-    branches:
-      - main
-      - master
 
 permissions:
   contents: read
@@ -23,10 +18,9 @@ concurrency:
 
 jobs:
   build-windows-x64:
-    name: Prepare toolchains and build x64 installers
+    name: Extract source, install toolchains, build EXE and MSI
     runs-on: windows-2022
     timeout-minutes: 90
-
     env:
       CI: 'true'
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
@@ -36,283 +30,248 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # NODE.JS
+      # IMPORTANT: the repository currently contains TL-Optimizer-Desktop.zip.
+      # This step extracts it automatically before searching for package.json.
+      - name: Find project or extract uploaded ZIP
+        id: prepare
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = $env:GITHUB_WORKSPACE
+          $skipPattern = '[\\/](\.git|node_modules|release|dist|\.cache)[\\/]'
+
+          function Find-TLOptimizerProject([string]$root) {
+            if (-not (Test-Path -LiteralPath $root)) { return @() }
+            $manifests = Get-ChildItem -LiteralPath $root -Filter 'package.json' -File -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -notmatch $skipPattern }
+            $validCandidates = @()
+            foreach ($manifestFile in $manifests) {
+              try {
+                $manifest = Get-Content -LiteralPath $manifestFile.FullName -Raw | ConvertFrom-Json
+                $mainFile = if ($manifest.main) { Join-Path $manifestFile.DirectoryName ([string]$manifest.main) } else { '' }
+                $hasBuildScript = $null -ne $manifest.scripts -and [bool]$manifest.scripts.'dist:win:x64'
+                $valid = ($manifest.name -eq 'tl-optimizer') -and
+                         ($manifest.main -eq 'electron/main.cjs') -and
+                         $hasBuildScript -and
+                         (Test-Path -LiteralPath (Join-Path $manifestFile.DirectoryName 'index.html')) -and
+                         (Test-Path -LiteralPath (Join-Path $manifestFile.DirectoryName 'app.js')) -and
+                         (Test-Path -LiteralPath $mainFile)
+                if ($valid) { $validCandidates += $manifestFile }
+              }
+              catch {
+                Write-Host "Ignoring invalid package manifest: $($manifestFile.FullName)"
+              }
+            }
+            return $validCandidates
+          }
+
+          # First support the usual case where project files are already extracted.
+          $validProjects = @(Find-TLOptimizerProject $repo)
+
+          # If the repo only has a ZIP, unpack it into the runner's temporary folder.
+          if ($validProjects.Count -eq 0) {
+            $archives = @(Get-ChildItem -LiteralPath $repo -Filter '*.zip' -File -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -notmatch $skipPattern } |
+              Sort-Object @{ Expression = { if ($_.Name -eq 'TL-Optimizer-Desktop.zip') { 0 } elseif ($_.Name -like 'TL-Optimizer-Desktop*.zip') { 1 } else { 2 } } }, Name)
+
+            if ($archives.Count -eq 0) {
+              Write-Host 'Repository root contents:'
+              Get-ChildItem -LiteralPath $repo -Force | Format-Table Name, Mode
+              throw 'No project source and no ZIP archive found. Upload TL-Optimizer-Desktop.zip or the extracted project files.'
+            }
+
+            $extractBase = Join-Path $env:RUNNER_TEMP 'tl-optimizer-extracted-source'
+            if (Test-Path -LiteralPath $extractBase) {
+              Remove-Item -LiteralPath $extractBase -Recurse -Force
+            }
+            New-Item -ItemType Directory -Path $extractBase -Force | Out-Null
+
+            foreach ($archive in $archives) {
+              $destination = Join-Path $extractBase ([IO.Path]::GetFileNameWithoutExtension($archive.Name))
+              New-Item -ItemType Directory -Path $destination -Force | Out-Null
+              Write-Host "Extracting archive: $($archive.FullName)"
+              try {
+                Expand-Archive -LiteralPath $archive.FullName -DestinationPath $destination -Force
+              }
+              catch {
+                Write-Warning "Could not extract $($archive.Name): $($_.Exception.Message)"
+                continue
+              }
+
+              $validProjects = @(Find-TLOptimizerProject $destination)
+              if ($validProjects.Count -gt 0) { break }
+            }
+          }
+
+          if ($validProjects.Count -eq 0) {
+            Write-Host 'Repository root contents:'
+            Get-ChildItem -LiteralPath $repo -Force | Format-Table Name, Mode
+            Write-Host 'ZIP files found:'
+            Get-ChildItem -LiteralPath $repo -Filter '*.zip' -File -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+            throw 'ZIP extraction finished, but no valid TL Optimizer package.json was found inside it.'
+          }
+
+          $selected = $validProjects | Sort-Object { $_.FullName.Length } | Select-Object -First 1
+          $projectRoot = $selected.DirectoryName
+          Write-Host "Project successfully located: $projectRoot"
+          Write-Host 'Project root files:'
+          Get-ChildItem -LiteralPath $projectRoot -Force | Format-Table Name, Mode
+
+          "project_dir=$projectRoot" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      # Node.js / npm for the Electron application.
       - name: Install Node.js 22
         uses: actions/setup-node@v4
         with:
           node-version: '22.x'
 
-      # C# / .NET
-      - name: Install .NET 8 and 10 SDKs
+      # .NET SDKs for C# projects. Both remain installed on the runner.
+      - name: Install .NET SDK 8
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: |
-            8.0.x
-            10.0.x
+          dotnet-version: '8.0.x'
 
-      # VISUAL STUDIO / MSBUILD
-      - name: Configure MSBuild
+      - name: Install .NET SDK 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      # windows-2022 includes Visual Studio 2022 Build Tools and Windows SDK.
+      - name: Configure Visual Studio 2022 MSBuild
         uses: microsoft/setup-msbuild@v2
         with:
           vs-version: '[17.0,18.0)'
           msbuild-architecture: x64
 
-      # NUGET
       - name: Install NuGet CLI
         uses: NuGet/setup-nuget@v2
 
-      # C / C++ / WINDOWS SDK
-      - name: Configure MSVC x64 and Windows SDK
+      - name: Configure MSVC C++ x64 environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
-      # LOCATE PACKAGE.JSON AUTOMATICALLY
-      - name: Locate TL Optimizer project root
-        id: locate-project
+      - name: Verify Node, .NET, C#, MSBuild, NuGet and C++ tools
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $repo = $env:GITHUB_WORKSPACE
-          $ignored = '[\\/](node_modules|\.git|release|dist|\.next|\.cache)[\\/]'
-
-          $candidates = Get-ChildItem -LiteralPath $repo -Filter 'package.json' -File -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -notmatch $ignored }
-
-          $valid = @()
-
-          foreach ($candidate in $candidates) {
-            try {
-              $manifest = Get-Content -LiteralPath $candidate.FullName -Raw | ConvertFrom-Json
-              $hasElectronMain = ($manifest.main -eq 'electron/main.cjs')
-              $hasBuildScript = $null -ne $manifest.scripts -and $null -ne $manifest.scripts.'dist:win:x64'
-              $hasHtml = Test-Path -LiteralPath (Join-Path $candidate.DirectoryName 'index.html')
-
-              if ($hasElectronMain -and $hasBuildScript -and $hasHtml) {
-                $valid += $candidate
-              }
-            }
-            catch {
-              Write-Host "Ignoring invalid package manifest: $($candidate.FullName)"
-            }
-          }
-
-          if ($valid.Count -eq 0) {
-            Write-Host 'Repository files:'
-            Get-ChildItem -LiteralPath $repo -Force | Format-Table Name, Mode
-
-            throw 'TL Optimizer project not found. Upload the project contents or keep tl-optimizer as a subfolder.'
-          }
-
-          $selected = $valid | Sort-Object { $_.FullName.Length } | Select-Object -First 1
-          $projectRoot = $selected.DirectoryName
-
-          Write-Host "TL Optimizer project root: $projectRoot"
-
-          Add-Content -Path $env:GITHUB_ENV -Value "TL_PROJECT_DIR=$projectRoot" -Encoding utf8
-          Add-Content -Path $env:GITHUB_OUTPUT -Value "project_dir=$projectRoot" -Encoding utf8
-
-      # VERIFY TOOLCHAINS
-      - name: Verify installed build dependencies
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-
           Write-Host '===== NODE / NPM ====='
           node --version
           npm --version
-
-          Write-Host '===== DOTNET / C# ====='
+          Write-Host '===== INSTALLED .NET SDKs ====='
           dotnet --list-sdks
-
           Write-Host '===== MSBUILD ====='
           msbuild -version -nologo
-
           Write-Host '===== NUGET ====='
           nuget help | Select-Object -First 3
-
-          Write-Host '===== MSVC ====='
-          $cl = Get-Command cl.exe -ErrorAction Stop
-          Write-Host $cl.Source
-
+          Write-Host '===== MSVC C++ COMPILER ====='
+          $compiler = Get-Command cl.exe -ErrorAction Stop
+          Write-Host $compiler.Source
           Write-Host '===== WINDOWS SDK ====='
-          if (-not $env:WindowsSdkDir) {
-            Write-Warning 'WindowsSdkDir was not exported; MSVC is still configured and the hosted SDK is available.'
-          } else {
-            Write-Host $env:WindowsSdkDir
-          }
+          if (-not $env:WindowsSdkDir) { Write-Warning 'WindowsSdkDir variable is not set; hosted Windows SDK remains installed.' }
+          else { Write-Host $env:WindowsSdkDir }
 
-          Write-Host 'All required toolchains are available.'
-
-      # RESTORE AND COMPILE C# IF PRESENT
+      # Compile any C# projects if the source archive actually contains them.
+      # The current TL Optimizer application is Electron/JavaScript and has no .csproj.
       - name: Restore NuGet and compile CSharp projects when present
         shell: pwsh
+        env:
+          TL_PROJECT_DIR: ${{ steps.prepare.outputs.project_dir }}
         run: |
           $ErrorActionPreference = 'Stop'
-          Set-Location $env:TL_PROJECT_DIR
-
-          $skip = '[\\/](node_modules|\.git|release|dist)[\\/]'
-
-          $solutions = @(Get-ChildItem -LiteralPath . -Filter '*.sln' -File -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -notmatch $skip })
-
-          $projects = @(Get-ChildItem -LiteralPath . -Filter '*.csproj' -File -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -notmatch $skip })
+          Set-Location -LiteralPath $env:TL_PROJECT_DIR
+          $skip = '[\\/](node_modules|release|dist|\.git)[\\/]'
+          $solutions = @(Get-ChildItem -LiteralPath . -Filter '*.sln' -File -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch $skip })
+          $projects = @(Get-ChildItem -LiteralPath . -Filter '*.csproj' -File -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch $skip })
 
           if ($solutions.Count -gt 0) {
             foreach ($solution in $solutions) {
-              Write-Host "NuGet restore: $($solution.FullName)"
-
-              & nuget restore $solution.FullName -NonInteractive
-
-              if ($LASTEXITCODE -ne 0) {
-                throw "NuGet restore failed for $($solution.Name)"
-              }
-
-              Write-Host "MSBuild Release: $($solution.FullName)"
-
-              & msbuild $solution.FullName /m /restore /p:Configuration=Release /verbosity:minimal
-
-              if ($LASTEXITCODE -ne 0) {
-                throw "MSBuild failed for $($solution.Name)"
-              }
+              nuget restore $solution.FullName -NonInteractive
+              if ($LASTEXITCODE -ne 0) { throw "NuGet restore failed: $($solution.Name)" }
+              msbuild $solution.FullName /m /restore /p:Configuration=Release /verbosity:minimal
+              if ($LASTEXITCODE -ne 0) { throw "MSBuild failed: $($solution.Name)" }
             }
           }
           elseif ($projects.Count -gt 0) {
             foreach ($project in $projects) {
-              Write-Host "MSBuild Release: $($project.FullName)"
-
-              & msbuild $project.FullName /m /restore /p:Configuration=Release /verbosity:minimal
-
-              if ($LASTEXITCODE -ne 0) {
-                throw "MSBuild failed for $($project.Name)"
-              }
+              msbuild $project.FullName /m /restore /p:Configuration=Release /verbosity:minimal
+              if ($LASTEXITCODE -ne 0) { throw "MSBuild failed: $($project.Name)" }
             }
           }
           else {
-            Write-Host 'No .sln or .csproj found. C# tools are installed; no C# source exists in this Electron project.'
+            Write-Host 'No C# solution/project exists in this Electron source. C# toolchains were installed and verified; C# compilation is not applicable.'
           }
 
-      # INSTALL JAVASCRIPT AND ELECTRON DEPENDENCIES
-      - name: Install npm and Electron dependencies
+      - name: Install npm, Electron and application dependencies
         shell: pwsh
+        env:
+          TL_PROJECT_DIR: ${{ steps.prepare.outputs.project_dir }}
         run: |
           $ErrorActionPreference = 'Stop'
-          Set-Location $env:TL_PROJECT_DIR
-
-          if (-not (Test-Path -LiteralPath 'package.json')) {
-            throw "package.json not found: $env:TL_PROJECT_DIR"
-          }
-
+          Set-Location -LiteralPath $env:TL_PROJECT_DIR
+          if (-not (Test-Path -LiteralPath 'package.json')) { throw "package.json missing after extraction: $env:TL_PROJECT_DIR" }
           npm config set fund false
           npm config set audit false
           npm config set fetch-retries 5
           npm config set fetch-retry-mintimeout 20000
           npm config set fetch-retry-maxtimeout 120000
-
           npm install --include=dev --no-audit --no-fund --prefer-online
-
-          if ($LASTEXITCODE -ne 0) {
-            throw 'npm install failed while installing Electron and electron-builder.'
-          }
-
-      # VALIDATE PROJECT FILES
-      - name: Validate project and Windows package targets
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          Set-Location $env:TL_PROJECT_DIR
-
-          $required = @(
-            'package.json',
-            'index.html',
-            'styles.css',
-            'app.js',
-            'electron/main.cjs',
-            'electron/preload.cjs',
-            'assets/icon.ico'
-          )
-
-          foreach ($file in $required) {
-            if (-not (Test-Path -LiteralPath $file)) {
-              throw "Required project file missing: $file"
-            }
-          }
-
-          node --check app.js
-          if ($LASTEXITCODE -ne 0) {
-            throw 'app.js contains a JavaScript syntax error.'
-          }
-
-          node --check electron/main.cjs
-          if ($LASTEXITCODE -ne 0) {
-            throw 'electron/main.cjs contains a JavaScript syntax error.'
-          }
-
-          node --check electron/preload.cjs
-          if ($LASTEXITCODE -ne 0) {
-            throw 'electron/preload.cjs contains a JavaScript syntax error.'
-          }
-
-          node -e "const p=require('./package.json'); const t=(p.build&&p.build.win&&p.build.win.target)||[]; const names=t.map(x=>typeof x==='string'?x:x.target); for (const n of ['nsis','msi','portable']) if (!names.includes(n)) throw new Error('Missing Windows target: '+n); if (!p.scripts || !p.scripts['dist:win:x64']) throw new Error('Missing dist:win:x64 npm script'); console.log('NSIS EXE, MSI and portable EXE targets are configured.');"
-
-          if ($LASTEXITCODE -ne 0) {
-            throw 'package.json Windows packaging configuration is invalid.'
-          }
-
+          if ($LASTEXITCODE -ne 0) { throw 'npm install failed.' }
           npx electron-builder --version
+          if ($LASTEXITCODE -ne 0) { throw 'Electron Builder installation/verification failed.' }
 
-          if ($LASTEXITCODE -ne 0) {
-            throw 'electron-builder could not be started.'
-          }
-
-      # BUILD MSI + EXE
-      - name: Build Windows x64 MSI and EXE installers
+      - name: Validate project files and installer configuration
         shell: pwsh
+        env:
+          TL_PROJECT_DIR: ${{ steps.prepare.outputs.project_dir }}
         run: |
           $ErrorActionPreference = 'Stop'
-          Set-Location $env:TL_PROJECT_DIR
+          Set-Location -LiteralPath $env:TL_PROJECT_DIR
+          $required = @('package.json','index.html','styles.css','app.js','electron/main.cjs','electron/preload.cjs','assets/icon.ico')
+          foreach ($file in $required) {
+            if (-not (Test-Path -LiteralPath $file)) { throw "Required file missing: $file" }
+          }
+          node --check app.js
+          if ($LASTEXITCODE -ne 0) { throw 'app.js syntax validation failed.' }
+          node --check electron/main.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'electron/main.cjs syntax validation failed.' }
+          node --check electron/preload.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'electron/preload.cjs syntax validation failed.' }
+          node -e "const p=require('./package.json'); const t=p.build?.win?.target||[]; const names=t.map(x=>typeof x==='string'?x:x.target); for(const n of ['nsis','msi','portable']) if(!names.includes(n)) throw new Error('Missing target '+n); if(!p.scripts?.['dist:win:x64']) throw new Error('Missing npm script dist:win:x64'); console.log('NSIS EXE + MSI + portable EXE targets validated.');"
+          if ($LASTEXITCODE -ne 0) { throw 'Windows installer configuration is invalid.' }
 
+      # Electron Builder provisions its compatible WiX and NSIS tool bundles
+      # for these targets; do not install unrelated global versions over them.
+      - name: Build Windows x64 Setup EXE, MSI and Portable EXE
+        shell: pwsh
+        env:
+          TL_PROJECT_DIR: ${{ steps.prepare.outputs.project_dir }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location -LiteralPath $env:TL_PROJECT_DIR
           npm run dist:win:x64 -- --publish never
+          if ($LASTEXITCODE -ne 0) { throw 'Electron Builder failed while generating Windows installers.' }
 
-          if ($LASTEXITCODE -ne 0) {
-            throw 'electron-builder failed to build the MSI/EXE installers.'
-          }
-
-      # VALIDATE OUTPUT
-      - name: Validate MSI and EXE artifacts
+      - name: Verify generated MSI and EXE files
         shell: pwsh
+        env:
+          TL_PROJECT_DIR: ${{ steps.prepare.outputs.project_dir }}
         run: |
           $ErrorActionPreference = 'Stop'
-          Set-Location $env:TL_PROJECT_DIR
-
           $release = Join-Path $env:TL_PROJECT_DIR 'release'
-
-          if (-not (Test-Path -LiteralPath $release)) {
-            throw 'release/ folder was not created.'
-          }
-
-          $exe = @(Get-ChildItem -LiteralPath $release -Filter '*.exe' -File -Recurse)
-          $msi = @(Get-ChildItem -LiteralPath $release -Filter '*.msi' -File -Recurse)
-
-          Write-Host '===== RELEASE FILES ====='
+          if (-not (Test-Path -LiteralPath $release)) { throw 'The release directory was not created.' }
+          $exeFiles = @(Get-ChildItem -LiteralPath $release -Filter '*.exe' -File -Recurse)
+          $msiFiles = @(Get-ChildItem -LiteralPath $release -Filter '*.msi' -File -Recurse)
+          Write-Host '===== RELEASE OUTPUT ====='
           Get-ChildItem -LiteralPath $release -File -Recurse | Format-Table Name, Length
+          if ($exeFiles.Count -lt 2) { throw "Expected setup and portable EXE; found $($exeFiles.Count)." }
+          if ($msiFiles.Count -lt 1) { throw 'The MSI target did not produce an .msi file.' }
+          Write-Host "SUCCESS: $($exeFiles.Count) EXE file(s), $($msiFiles.Count) MSI file(s)."
 
-          if ($exe.Count -lt 2) {
-            throw "Expected setup EXE and portable EXE; found $($exe.Count)."
-          }
-
-          if ($msi.Count -lt 1) {
-            throw 'MSI was not generated. Review the WiX/electron-builder output above.'
-          }
-
-          Write-Host "Validated $($exe.Count) EXE file(s) and $($msi.Count) MSI file(s)."
-
-      # UPLOAD ARTIFACTS
-      - name: Upload MSI and EXE installers
+      - name: Upload Windows installers
         uses: actions/upload-artifact@v4
         with:
           name: TL-Optimizer-Windows-x64-EXE-MSI
-          path: ${{ steps.locate-project.outputs.project_dir }}/release/
+          path: ${{ steps.prepare.outputs.project_dir }}/release/
           if-no-files-found: error
           retention-days: 30
